@@ -101,7 +101,7 @@ pub fn read_with_metadata_spans<T: Write>(
         pandoc::Pandoc,
         ASTContext,
         Vec<quarto_error_reporting::DiagnosticMessage>,
-        Vec<quarto_source_map::SourceInfo>,
+        Vec<(quarto_source_map::SourceInfo, bool)>,
     ),
     Vec<quarto_error_reporting::DiagnosticMessage>,
 > {
@@ -162,7 +162,7 @@ fn read_impl<T: Write>(
         pandoc::Pandoc,
         ASTContext,
         Vec<quarto_error_reporting::DiagnosticMessage>,
-        Vec<quarto_source_map::SourceInfo>,
+        Vec<(quarto_source_map::SourceInfo, bool)>,
     ),
     Vec<quarto_error_reporting::DiagnosticMessage>,
 > {
@@ -304,7 +304,8 @@ fn read_impl<T: Write>(
     // Track the source_info of the metadata block (for simple case with single block)
     let mut meta_source_info: Option<quarto_source_map::SourceInfo> = None;
     // Track every quarto_minus_metadata block recognized by tree-sitter-qmd
-    let mut metadata_spans: Vec<quarto_source_map::SourceInfo> = Vec::new();
+    // along with whether its YAML root decoded as a mapping (`ConfigValueKind::Map`).
+    let mut metadata_spans: Vec<(quarto_source_map::SourceInfo, bool)> = Vec::new();
     // Create a separate diagnostic collector for metadata parsing warnings
     let mut meta_diagnostics = DiagnosticCollector::new();
 
@@ -313,11 +314,12 @@ fn read_impl<T: Write>(
             if rb.format != "quarto_minus_metadata" {
                 return Unchanged(rb);
             }
-            metadata_spans.push(rb.source_info.clone());
             // Phase 5: Work directly with ConfigValue, no MetaValueWithSourceInfo conversion
             // rawblock_to_config_value uses DocumentMetadata context, so strings are already
             // parsed as markdown (PandocInlines/PandocBlocks), not raw Scalar(String).
             let config_value = rawblock_to_config_value(&rb, &mut meta_diagnostics);
+            let is_map = matches!(config_value.value, ConfigValueKind::Map(_));
+            metadata_spans.push((rb.source_info.clone(), is_map));
 
             // Check if this is lexical metadata directly on ConfigValue
             let is_lexical = config_value

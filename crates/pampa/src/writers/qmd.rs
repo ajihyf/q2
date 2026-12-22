@@ -1387,17 +1387,19 @@ fn cell_has_simple_content(content: &[Block]) -> bool {
 /// A table can use pipe format if:
 /// - No cells have row_span > 1 or col_span > 1
 /// - All cells contain only "simple" content (single Para/Plain without breaks)
+fn inline_is_visually_empty(inline: &Inline) -> bool {
+    match inline {
+        Inline::Space(_) | Inline::SoftBreak(_) | Inline::LineBreak(_) => true,
+        Inline::Str(s) => s.text.trim().is_empty(),
+        _ => false,
+    }
+}
+
 fn cell_is_visually_empty(cell: &crate::pandoc::Cell) -> bool {
     cell.content.is_empty()
         || cell.content.iter().all(|block| match block {
-            Block::Plain(p) => p.content.is_empty()
-                || p.content
-                    .iter()
-                    .all(|inl| matches!(inl, Inline::Space(_) | Inline::SoftBreak(_))),
-            Block::Paragraph(p) => p.content.is_empty()
-                || p.content
-                    .iter()
-                    .all(|inl| matches!(inl, Inline::Space(_) | Inline::SoftBreak(_))),
+            Block::Plain(p) => p.content.iter().all(inline_is_visually_empty),
+            Block::Paragraph(p) => p.content.iter().all(inline_is_visually_empty),
             _ => false,
         })
 }
@@ -4317,5 +4319,57 @@ mod finalset_table_writer_tests {
         .unwrap();
         assert!(diags.is_empty());
         assert_eq!(spans.len(), 1);
+        assert!(spans[0].1);
+
+        let non_map_leading = "---\n# Heading\n\nBody\n\n---\n\nEnd\n";
+        let (_, _, diags, spans) = crate::readers::qmd::read_with_metadata_spans(
+            non_map_leading.as_bytes(),
+            false,
+            "test.qmd",
+            &mut io::sink(),
+            true,
+            None,
+        )
+        .unwrap();
+        assert!(diags.is_empty());
+        assert_eq!(spans.len(), 1);
+        assert!(!spans[0].1, "scalar YAML metadata must report is_map=false");
+    }
+
+    #[test]
+    fn blank_str_header_cells_stay_list_table() {
+        let src = "| A | B |\n|---|---|\n| 1 | 2 |\n";
+        let (mut doc, _, _) =
+            read_qmd(src.as_bytes(), false, "test.qmd", &mut io::sink(), true, None).unwrap();
+        let Some(Block::Table(table)) = doc.blocks.first_mut() else {
+            panic!("expected table");
+        };
+        for (idx, cell) in table.head.rows[0].cells.iter_mut().enumerate() {
+            let Some(Block::Plain(plain)) = cell.content.first_mut() else {
+                panic!("expected plain");
+            };
+            plain.content = vec![Inline::Str(crate::pandoc::Str {
+                text: if idx == 0 { "" } else { " " }.to_string(),
+                source_info: plain.source_info.clone(),
+            })];
+        }
+        let mut buf = Vec::new();
+        write(&doc, &mut buf).unwrap();
+        let emitted = String::from_utf8(buf).unwrap();
+        assert!(emitted.contains(".list-table"), "emitted:\n{emitted}");
+        let (reparsed, _, diags) = read_qmd(
+            emitted.as_bytes(),
+            false,
+            "test.qmd",
+            &mut io::sink(),
+            true,
+            None,
+        )
+        .unwrap();
+        assert!(diags.is_empty());
+        let Some(Block::Table(rt)) = reparsed.blocks.first() else {
+            panic!("expected table");
+        };
+        assert_eq!(rt.head.rows.len(), 1);
     }
 }
