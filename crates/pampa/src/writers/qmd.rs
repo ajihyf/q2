@@ -1657,11 +1657,6 @@ fn write_list_table(
         .iter()
         .any(|(_, w)| matches!(w, ColWidth::Percentage(_)));
     if has_non_default_widths {
-        let default_count = table
-            .colspec
-            .iter()
-            .filter(|(_, w)| matches!(w, ColWidth::Default))
-            .count();
         let pct_sum: f64 = table
             .colspec
             .iter()
@@ -1671,10 +1666,35 @@ fn write_list_table(
             })
             .sum();
         // `postprocess::build_list_table` parses `0` as `ColWidth::Default`
-        // (contributing weight 1.0 to the normalization denominator) and
-        // normalizes each positive ratio `r` to `r / (default_count + sum(r))`.
-        // Scaling positive percentages by `default_count / (1.0 - pct_sum)`
-        // preserves exact `(Default, Percentage(p))` widths on re-parse.
+        // (contributing weight 1.0 to the normalization denominator) and pads
+        // columns past the end of `widths` with `ColWidth::Default` without
+        // adding them to the denominator.
+        //
+        // When there are no leading/interior `Default` entries and the explicit
+        // percentages already sum to 1.0 (e.g. `widths="3"` on a 2-column table
+        // yielding `[Percentage(1.0), Default]`), all `Default`s are trailing
+        // omitted columns and must be trimmed so re-parse does not dilute the
+        // percentages. Otherwise, every `Default` participates in the sum and
+        // scaling percentages by `default_count / (1.0 - pct_sum)` recovers the
+        // exact `(Default, Percentage(p))` values on re-parse.
+        let last_pct_len = table
+            .colspec
+            .iter()
+            .rposition(|(_, w)| matches!(w, ColWidth::Percentage(_)))
+            .map_or(0, |idx| idx + 1);
+        let has_leading_or_interior_default = table.colspec[..last_pct_len]
+            .iter()
+            .any(|(_, w)| matches!(w, ColWidth::Default));
+        let trailing_defaults_only = !has_leading_or_interior_default && pct_sum >= 1.0 - 1e-12;
+        let emit_colspec = if trailing_defaults_only {
+            &table.colspec[..last_pct_len]
+        } else {
+            &table.colspec[..]
+        };
+        let default_count = emit_colspec
+            .iter()
+            .filter(|(_, w)| matches!(w, ColWidth::Default))
+            .count();
         let scale = if default_count > 0 && pct_sum < 1.0 {
             let candidate = (default_count as f64) / (1.0 - pct_sum);
             if candidate.is_finite() && candidate > 0.0 {
@@ -1685,8 +1705,7 @@ fn write_list_table(
         } else {
             1.0
         };
-        let widths: Vec<String> = table
-            .colspec
+        let widths: Vec<String> = emit_colspec
             .iter()
             .map(|(_, w)| match w {
                 ColWidth::Percentage(p) => format!("{}", p * scale),
@@ -2471,6 +2490,51 @@ fn write_soft_break(
     writeln!(buf)
 }
 
+/// Write an inline run enclosed by flanking markdown delimiters (`*`, `_`,
+/// `**`, `__`, `~~`). CommonMark forbids unescaped whitespace immediately
+/// inside a flanking delimiter run, so leading/trailing whitespace characters
+/// (for example from `*&#32;*` -> `Emph([Str(" ")])`) are emitted as numeric
+/// character references (`&#32;`, etc.) so the delimiter pair round-trips
+/// without degrading to literal punctuation or nested lists.
+fn write_flanking_inline_run(
+    inlines: &[Inline],
+    buf: &mut dyn std::io::Write,
+    ctx: &mut QmdWriterContext,
+) -> std::io::Result<()> {
+    let mut inner_buf = Vec::new();
+    write_inline_run(inlines, &mut inner_buf, ctx, false)?;
+    let Ok(inner) = std::str::from_utf8(&inner_buf) else {
+        return buf.write_all(&inner_buf);
+    };
+    let Some(first) = inner.chars().next() else {
+        return Ok(());
+    };
+    let first_ws = first.is_whitespace();
+    let last = inner.chars().next_back().unwrap_or(first);
+    let last_ws = last.is_whitespace();
+    if !first_ws && !last_ws {
+        return buf.write_all(inner.as_bytes());
+    }
+    let first_len = first.len_utf8();
+    if first_len == inner.len() {
+        return write!(buf, "&#{};", first as u32);
+    }
+    let mut start = 0;
+    let mut end = inner.len();
+    if first_ws {
+        write!(buf, "&#{};", first as u32)?;
+        start = first_len;
+    }
+    if last_ws {
+        end -= last.len_utf8();
+    }
+    buf.write_all(&inner.as_bytes()[start..end])?;
+    if last_ws {
+        write!(buf, "&#{};", last as u32)?;
+    }
+    Ok(())
+}
+
 fn write_emph(
     emph: &crate::pandoc::Emph,
     buf: &mut dyn std::io::Write,
@@ -2486,7 +2550,7 @@ fn write_emph(
     write!(buf, "{}", delim_str)?;
     ctx.push_emphasis(delimiter, false);
 
-    write_inline_run(&emph.content, buf, ctx, false)?;
+    write_flanking_inline_run(&emph.content, buf, ctx)?;
 
     ctx.pop_emphasis();
     write!(buf, "{}", delim_str)
@@ -2507,7 +2571,7 @@ fn write_strong(
     write!(buf, "{}", delim_str)?;
     ctx.push_emphasis(delimiter, true);
 
-    write_inline_run(&strong.content, buf, ctx, false)?;
+    write_flanking_inline_run(&strong.content, buf, ctx)?;
 
     ctx.pop_emphasis();
     write!(buf, "{}", delim_str)
@@ -2623,7 +2687,7 @@ fn write_strikeout(
     ctx: &mut QmdWriterContext,
 ) -> std::io::Result<()> {
     write!(buf, "~~")?;
-    write_inline_run(&strikeout.content, buf, ctx, false)?;
+    write_flanking_inline_run(&strikeout.content, buf, ctx)?;
     write!(buf, "~~")
 }
 
@@ -4405,6 +4469,10 @@ mod finalset_table_writer_tests {
     fn list_table_mixed_default_and_percentage_widths_roundtrip_exactly() {
         for src in [
             "::: {.list-table widths=\"0,3\"}\n\n* - A\n  - B\n* - 1\n  - 2\n:::\n",
+            "::: {.list-table widths=\"3,0\"}\n\n* - A\n  - B\n* - 1\n  - 2\n:::\n",
+            "::: {.list-table widths=\"3\"}\n\n* - A\n  - B\n* - 1\n  - 2\n:::\n",
+            "::: {.list-table widths=\"1,2\"}\n\n* - A\n  - B\n  - C\n* - 1\n  - 2\n  - 3\n:::\n",
+            "::: {.list-table widths=\"0,3\"}\n\n* - A\n  - B\n  - C\n* - 1\n  - 2\n  - 3\n:::\n",
             "::: {.list-table widths=\"0,2,0\"}\n\n* - A\n  - B\n  - C\n* - 1\n  - 2\n  - 3\n:::\n",
         ] {
             let (orig, _, diags) =
@@ -4428,7 +4496,40 @@ mod finalset_table_writer_tests {
             else {
                 panic!("expected tables");
             };
-            assert_eq!(t1.colspec, t2.colspec, "emitted:\n{emitted}");
+            assert_eq!(t1.colspec, t2.colspec, "src:\n{src}\nemitted:\n{emitted}");
+        }
+    }
+
+    #[test]
+    fn flanking_whitespace_in_emph_strong_strikeout_roundtrips() {
+        for src in [
+            "| *&#32;* | *&#32;* |\n| --- | --- |\n| 1 | 2 |\n",
+            "*&#32;*\n",
+            "**&#32;**\n",
+            "~~&#32;~~\n",
+            "*&#32;hello&#32;*\n",
+        ] {
+            let (orig, _, diags) =
+                read_qmd(src.as_bytes(), false, "test.qmd", &mut io::sink(), true, None).unwrap();
+            assert!(diags.is_empty());
+            let mut buf = Vec::new();
+            write(&orig, &mut buf).unwrap();
+            let emitted = String::from_utf8(buf).unwrap();
+            assert!(!emitted.contains("* *"), "emitted:\n{emitted}");
+            let (reparsed, _, rdiags) = read_qmd(
+                emitted.as_bytes(),
+                false,
+                "test.qmd",
+                &mut io::sink(),
+                true,
+                None,
+            )
+            .unwrap();
+            assert!(rdiags.is_empty(), "emitted:\n{emitted}\ndiags: {rdiags:?}");
+            assert!(
+                quarto_ast_reconcile::structural_eq_blocks(&orig.blocks, &reparsed.blocks),
+                "AST changed for {src:?} -> {emitted:?}"
+            );
         }
     }
 
