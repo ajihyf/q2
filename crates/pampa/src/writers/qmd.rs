@@ -2204,7 +2204,7 @@ fn escape_markdown(
 /// though it is ordinary text elsewhere (see [`line_start_hazard`]).
 fn escape_markdown_at(
     text: &str,
-    start_prev_is_alnum: bool,
+    _start_prev_is_alnum: bool,
     line_start_escapes: LineStartEscapes,
     force_escape_at: Option<usize>,
 ) -> String {
@@ -2263,11 +2263,12 @@ fn escape_markdown_at(
             // character references (&quot;, &#34;) or programmatic ASTs —
             // parsed quotation marks become Quoted nodes instead.
 
-            // Smart typography → ASCII source spelling, emitted UNescaped so the
-            // reader re-converts it back to the Unicode character.
-            '\u{2014}' => result.push_str("---"), // em dash
-            '\u{2013}' => result.push_str("--"),  // en dash
-            '\u{2026}' => result.push_str("..."), // ellipsis
+            // Preserve literal Unicode typography directly instead of
+            // folding back to ASCII `---`/`--`/`...`/`'` (which collides with
+            // adjacent ASCII hyphens/periods/quotes on re-read). Literal ASCII
+            // straight apostrophe `'` is written as `&#39;` so the smart-quote
+            // reader does not promote it to U+2019 (`’`).
+            '\u{2014}' | '\u{2013}' | '\u{2026}' | '\u{2019}' => result.push(ch),
 
             // Literal ASCII runs the reader's smart pass would convert: escape
             // per character so they round-trip as literal text.
@@ -2304,19 +2305,7 @@ fn escape_markdown_at(
                 continue; // `i` already advanced past the run
             }
 
-            '\'' | '\u{2019}' => {
-                let prev_is_alnum = if i > 0 {
-                    chars[i - 1].is_alphanumeric()
-                } else {
-                    start_prev_is_alnum
-                };
-                let next_is_alnum = chars.get(i + 1).is_some_and(|c| c.is_alphanumeric());
-                if prev_is_alnum && next_is_alnum {
-                    result.push('\'');
-                } else {
-                    result.push_str("\\'");
-                }
-            }
+            '\'' => result.push_str("&#39;"),
 
             // A `&` that begins something the reader would lex as an
             // `entity_reference` or `numeric_character_reference` must be
@@ -3177,28 +3166,32 @@ mod smart_typography_writer_tests {
 
     #[test]
     fn canonicalizes_unicode_smart_chars_unescaped() {
-        // Unicode smart chars become their ASCII spelling, emitted UNescaped so
-        // the reader re-converts them.
+        // Unicode smart typography stays literal Unicode to avoid adjacent-dash
+        // / dot collisions on re-read, while ASCII straight apostrophe uses
+        // `&#39;` so smart-quote parsing does not promote it to U+2019.
         assert_eq!(
             escape_markdown("\u{2014}", false, LineStartEscapes::Always),
-            "---"
-        ); // em → ---
+            "\u{2014}"
+        );
         assert_eq!(
             escape_markdown("\u{2013}", false, LineStartEscapes::Always),
-            "--"
-        ); // en → --
+            "\u{2013}"
+        );
         assert_eq!(
             escape_markdown("\u{2026}", false, LineStartEscapes::Always),
-            "..."
-        ); // … → ...
+            "\u{2026}"
+        );
         assert_eq!(
             escape_markdown("a\u{2014}b\u{2026}c", false, LineStartEscapes::Always),
-            "a---b...c"
+            "a\u{2014}b\u{2026}c"
         );
-        // ’ between alnums is kept as ', elsewhere escaped.
         assert_eq!(
             escape_markdown("don\u{2019}t", false, LineStartEscapes::Always),
-            "don't"
+            "don\u{2019}t"
+        );
+        assert_eq!(
+            escape_markdown("Earth's", false, LineStartEscapes::Always),
+            "Earth&#39;s"
         );
     }
 
@@ -4557,6 +4550,58 @@ mod finalset_table_writer_tests {
             )
             .unwrap();
             assert_eq!(spans.len(), 1, "case {label} missed metadata span: {spans:?}");
+        }
+    }
+
+    #[test]
+    fn smart_typography_and_ascii_apostrophe_roundtrip_without_mutation() {
+        for sample in [
+            "Earth's",
+            "Earth\u{2019}s",
+            "'quoted'",
+            "\u{2018}新声\u{2019}与\u{201c}旧调\u{201d}",
+            "\u{2014}\u{2014}近代报刊",
+            "x\u{2013}\u{2014}y",
+            "x\u{2013}\u{2013}y",
+            "x-\u{2013}y",
+            "x.\u{2026}y",
+            "a--b",
+            "a---b",
+            "a...b",
+        ] {
+            let (mut doc, _, init_diags) = read_qmd(
+                b"placeholder\n",
+                false,
+                "test.qmd",
+                &mut io::sink(),
+                true,
+                None,
+            )
+            .unwrap();
+            assert!(init_diags.is_empty());
+            if let Block::Paragraph(p) = &mut doc.blocks[0] {
+                if let Inline::Str(s) = &mut p.content[0] {
+                    s.text = sample.to_string();
+                }
+            }
+            let mut buf = Vec::new();
+            write(&doc, &mut buf).unwrap();
+            let emitted = String::from_utf8(buf).unwrap();
+            let (reparsed, _, diags) = read_qmd(
+                emitted.as_bytes(),
+                false,
+                "test.qmd",
+                &mut io::sink(),
+                true,
+                None,
+            )
+            .unwrap();
+            assert!(diags.is_empty(), "emitted={emitted:?}, diags={diags:?}");
+            assert!(
+                quarto_ast_reconcile::structural_eq_blocks(&doc.blocks, &reparsed.blocks),
+                "mutated {sample:?} -> emitted {emitted:?} -> reparsed {:?}",
+                reparsed.blocks
+            );
         }
     }
 }
