@@ -2506,31 +2506,19 @@ fn write_flanking_inline_run(
     let Ok(inner) = std::str::from_utf8(&inner_buf) else {
         return buf.write_all(&inner_buf);
     };
-    let Some(first) = inner.chars().next() else {
-        return Ok(());
-    };
-    let first_ws = first.is_whitespace();
-    let last = inner.chars().next_back().unwrap_or(first);
-    let last_ws = last.is_whitespace();
-    if !first_ws && !last_ws {
+    let trimmed_start = inner.trim_start();
+    let lead_len = inner.len() - trimmed_start.len();
+    let trimmed = trimmed_start.trim_end();
+    let trail_start = lead_len + trimmed.len();
+    if lead_len == 0 && trail_start == inner.len() {
         return buf.write_all(inner.as_bytes());
     }
-    let first_len = first.len_utf8();
-    if first_len == inner.len() {
-        return write!(buf, "&#{};", first as u32);
+    for ch in inner[..lead_len].chars() {
+        write!(buf, "&#{};", ch as u32)?;
     }
-    let mut start = 0;
-    let mut end = inner.len();
-    if first_ws {
-        write!(buf, "&#{};", first as u32)?;
-        start = first_len;
-    }
-    if last_ws {
-        end -= last.len_utf8();
-    }
-    buf.write_all(&inner.as_bytes()[start..end])?;
-    if last_ws {
-        write!(buf, "&#{};", last as u32)?;
+    buf.write_all(trimmed.as_bytes())?;
+    for ch in inner[trail_start..].chars() {
+        write!(buf, "&#{};", ch as u32)?;
     }
     Ok(())
 }
@@ -4508,6 +4496,8 @@ mod finalset_table_writer_tests {
             "**&#32;**\n",
             "~~&#32;~~\n",
             "*&#32;hello&#32;*\n",
+            "*&#32;&#32;&#32;hello&#32;&#32;&#32;*\n",
+            "| *&#32;&#32;&#32;hello&#32;&#32;&#32;* | *&#32;&#32;* |\n| --- | --- |\n| 1 | 2 |\n",
         ] {
             let (orig, _, diags) =
                 read_qmd(src.as_bytes(), false, "test.qmd", &mut io::sink(), true, None).unwrap();
