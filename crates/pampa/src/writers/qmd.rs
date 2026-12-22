@@ -1388,6 +1388,39 @@ fn cell_has_simple_content(content: &[Block]) -> bool {
 /// - No cells have row_span > 1 or col_span > 1
 /// - All cells contain only "simple" content (single Para/Plain without breaks)
 fn table_can_use_pipe_format(table: &Table) -> bool {
+    // Pipe tables only support a single non-empty header row; 0-row or
+    // multi-row headers (and single all-empty header rows, which pipe-table
+    // parsing lowers to an empty TableHead) require list-table format.
+    if table.head.rows.len() != 1
+        || table.head.rows[0]
+            .cells
+            .iter()
+            .all(|cell| cell.content.is_empty())
+    {
+        return false;
+    }
+
+    // Pipe tables cannot preserve explicit column percentage widths; only a
+    // list-table's `widths` attribute can.
+    if table
+        .colspec
+        .iter()
+        .any(|(_, width)| matches!(width, crate::pandoc::ColWidth::Percentage(_)))
+    {
+        return false;
+    }
+
+    // Pipe tables attach `table.attr` onto the caption line; captionless tables
+    // with attributes require list-table format so attributes are not dropped.
+    let has_emittable_caption = table.caption.long.as_ref().is_some_and(|blocks| {
+        blocks
+            .iter()
+            .any(|b| matches!(b, Block::Plain(_) | Block::Paragraph(_)))
+    });
+    if !is_empty_attr(&table.attr) && !has_emittable_caption {
+        return false;
+    }
+
     // GH #1335: pipe tables have no row-head columns; only a list-table's
     // `header-cols` can express them.
     if table.bodies.iter().any(|b| b.rowhead_columns > 0) {
@@ -1802,6 +1835,27 @@ fn write_list_table_rows<'a>(
                 writeln!(buf)?;
             } else {
                 let (first, rest) = cell.content.split_first().unwrap();
+                // If the cell has no attributes of its own, guard a leading
+                // empty Span (or NoteReference, which postprocess lowers to an
+                // empty `.quarto-note-reference` Span before list-table
+                // desugaring) with an empty `[]{} ` prefix so
+                // `extract_cell_attrs` consumes `[]{}` instead of swallowing
+                // cell content as cell attributes.
+                let first_inline_would_parse_as_cell_attr = !needs_attrs
+                    && match first {
+                        Block::Plain(p) => matches!(
+                            p.content.first(),
+                            Some(Inline::Span(sp)) if sp.content.is_empty()
+                        ) || matches!(p.content.first(), Some(Inline::NoteReference(_))),
+                        Block::Paragraph(p) => matches!(
+                            p.content.first(),
+                            Some(Inline::Span(sp)) if sp.content.is_empty()
+                        ) || matches!(p.content.first(), Some(Inline::NoteReference(_))),
+                        _ => false,
+                    };
+                if first_inline_would_parse_as_cell_attr {
+                    write!(buf, "[]{{}} ")?;
+                }
                 match first {
                     Block::Plain(p) => {
                         for inline in &p.content {
@@ -4042,5 +4096,105 @@ mod ampersand_escape_writer_tests {
         // The whole point: these two Strs must not produce the same bytes.
         assert_ne!(esc("&ZeroWidthSpace;"), esc("\u{200B}"));
         assert_ne!(esc("&copy;"), esc("\u{00A9}"));
+    }
+}
+
+#[cfg(test)]
+mod finalset_table_writer_tests {
+    use super::write;
+    use crate::pandoc::{Block, ColWidth, Inline};
+    use crate::readers::qmd::read as read_qmd;
+    use std::io;
+
+    fn roundtrip(src: &str) -> (String, crate::pandoc::Pandoc) {
+        let (doc, _, diags) =
+            read_qmd(src.as_bytes(), false, "test.qmd", &mut io::sink(), true, None).unwrap();
+        assert!(diags.is_empty(), "parse diags: {diags:?}");
+        let mut buf = Vec::new();
+        write(&doc, &mut buf).unwrap();
+        let emitted = String::from_utf8(buf).unwrap();
+        let (reparsed, _, rdiags) = read_qmd(
+            emitted.as_bytes(),
+            false,
+            "test.qmd",
+            &mut io::sink(),
+            true,
+            None,
+        )
+        .unwrap();
+        assert!(rdiags.is_empty(), "reparse diags: {rdiags:?}\nemitted:\n{emitted}");
+        (emitted, reparsed)
+    }
+
+    #[test]
+    fn multi_header_zero_header_colwidth_and_captionless_attr_stay_list_table() {
+        let cases = [
+            // 2 header rows
+            "::: {.list-table header-rows=\"2\"}\n\n* - H1a\n  - H1b\n* - H2a\n  - H2b\n* - B1a\n  - B1b\n:::\n",
+            // 0 header rows
+            "::: {.list-table header-rows=\"0\"}\n\n* - B1a\n  - B1b\n* - B2a\n  - B2b\n:::\n",
+            // Explicit column percentage widths
+            "::: {.list-table widths=\"30,70\"}\n\n* - H1\n  - H2\n* - B1\n  - B2\n:::\n",
+            // Captionless table with attributes
+            "::: {#tbl-no-cap .list-table .grid}\n\n* - H1\n  - H2\n* - B1\n  - B2\n:::\n",
+        ];
+        for src in cases {
+            let (emitted, reparsed) = roundtrip(src);
+            assert!(
+                emitted.contains(".list-table"),
+                "expected list-table output:\n{emitted}"
+            );
+            assert!(matches!(reparsed.blocks.first(), Some(Block::Table(_))));
+        }
+
+        let (_, reparsed_two) = roundtrip(cases[0]);
+        let Some(Block::Table(t)) = reparsed_two.blocks.first() else {
+            panic!("expected table");
+        };
+        assert_eq!(t.head.rows.len(), 2);
+
+        let (_, reparsed_zero) = roundtrip(cases[1]);
+        let Some(Block::Table(t)) = reparsed_zero.blocks.first() else {
+            panic!("expected table");
+        };
+        assert_eq!(t.head.rows.len(), 0);
+
+        let (_, reparsed_widths) = roundtrip(cases[2]);
+        let Some(Block::Table(t)) = reparsed_widths.blocks.first() else {
+            panic!("expected table");
+        };
+        assert!(matches!(t.colspec[0].1, ColWidth::Percentage(_)));
+
+        let (_, reparsed_attr) = roundtrip(cases[3]);
+        let Some(Block::Table(t)) = reparsed_attr.blocks.first() else {
+            panic!("expected table");
+        };
+        assert_eq!(t.attr.0, "tbl-no-cap");
+        assert!(t.attr.1.iter().any(|c| c == "grid"));
+    }
+
+    #[test]
+    fn list_table_cell_leading_empty_span_is_guarded() {
+        let src = concat!(
+            "::: {.list-table header-rows=\"0\"}\n\n",
+            "* - []{} []{.fs-space n=\"2\"}indented\n",
+            "  - plain\n",
+            ":::\n"
+        );
+        let (emitted, reparsed) = roundtrip(src);
+        assert!(emitted.contains("[]{} []{.fs-space"), "emitted:\n{emitted}");
+        let Some(Block::Table(t)) = reparsed.blocks.first() else {
+            panic!("expected table");
+        };
+        let cell = &t.bodies[0].body[0].cells[0];
+        assert!(cell.attr.1.is_empty(), "cell attr should stay empty: {:?}", cell.attr);
+        let Some(Block::Plain(p)) = cell.content.first() else {
+            panic!("expected plain block: {:?}", cell.content);
+        };
+        assert!(
+            matches!(p.content.first(), Some(Inline::Span(sp)) if sp.content.is_empty() && sp.attr.1.iter().any(|c| c == "fs-space")),
+            "leading empty content span must survive roundtrip: {:?}",
+            p.content
+        );
     }
 }
