@@ -9,8 +9,8 @@
 
 use crate::pandoc::ast_context::ASTContext;
 use crate::pandoc::attr::{Attr, AttrSourceInfo};
-use crate::pandoc::block::{Block, Div};
-use crate::pandoc::location::node_source_info_with_context;
+use crate::pandoc::block::{Block, Div, RawBlock};
+use crate::pandoc::location::{node_source_info_with_context, range_to_source_info_with_context};
 use hashlink::LinkedHashMap;
 
 use super::pandocnativeintermediate::PandocNativeIntermediate;
@@ -63,6 +63,13 @@ pub fn process_editorial_div(
             }
             PandocNativeIntermediate::IntermediateSection(blocks) => {
                 content.extend(blocks);
+            }
+            PandocNativeIntermediate::IntermediateMetadataString(text, range) => {
+                content.push(Block::RawBlock(Box::new(RawBlock {
+                    format: "quarto_minus_metadata".to_string(),
+                    text,
+                    source_info: range_to_source_info_with_context(&range, context),
+                })));
             }
             _ => {
                 // block_continuation markers and other delimiters

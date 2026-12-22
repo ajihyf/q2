@@ -1657,12 +1657,40 @@ fn write_list_table(
         .iter()
         .any(|(_, w)| matches!(w, ColWidth::Percentage(_)));
     if has_non_default_widths {
+        let default_count = table
+            .colspec
+            .iter()
+            .filter(|(_, w)| matches!(w, ColWidth::Default))
+            .count();
+        let pct_sum: f64 = table
+            .colspec
+            .iter()
+            .filter_map(|(_, w)| match w {
+                ColWidth::Percentage(p) => Some(*p),
+                ColWidth::Default => None,
+            })
+            .sum();
+        // `postprocess::build_list_table` parses `0` as `ColWidth::Default`
+        // (contributing weight 1.0 to the normalization denominator) and
+        // normalizes each positive ratio `r` to `r / (default_count + sum(r))`.
+        // Scaling positive percentages by `default_count / (1.0 - pct_sum)`
+        // preserves exact `(Default, Percentage(p))` widths on re-parse.
+        let scale = if default_count > 0 && pct_sum < 1.0 {
+            let candidate = (default_count as f64) / (1.0 - pct_sum);
+            if candidate.is_finite() && candidate > 0.0 {
+                candidate
+            } else {
+                1.0
+            }
+        } else {
+            1.0
+        };
         let widths: Vec<String> = table
             .colspec
             .iter()
             .map(|(_, w)| match w {
-                ColWidth::Percentage(p) => format!("{}", p),
-                ColWidth::Default => "1".to_string(),
+                ColWidth::Percentage(p) => format!("{}", p * scale),
+                ColWidth::Default => "0".to_string(),
             })
             .collect();
         attrs.push(format!("widths=\"{}\"", widths.join(",")));
@@ -4371,5 +4399,73 @@ mod finalset_table_writer_tests {
             panic!("expected table");
         };
         assert_eq!(rt.head.rows.len(), 1);
+    }
+
+    #[test]
+    fn list_table_mixed_default_and_percentage_widths_roundtrip_exactly() {
+        for src in [
+            "::: {.list-table widths=\"0,3\"}\n\n* - A\n  - B\n* - 1\n  - 2\n:::\n",
+            "::: {.list-table widths=\"0,2,0\"}\n\n* - A\n  - B\n  - C\n* - 1\n  - 2\n  - 3\n:::\n",
+        ] {
+            let (orig, _, diags) =
+                read_qmd(src.as_bytes(), false, "test.qmd", &mut io::sink(), true, None).unwrap();
+            assert!(diags.is_empty());
+            let mut buf = Vec::new();
+            write(&orig, &mut buf).unwrap();
+            let emitted = String::from_utf8(buf).unwrap();
+            let (reparsed, _, rdiags) = read_qmd(
+                emitted.as_bytes(),
+                false,
+                "test.qmd",
+                &mut io::sink(),
+                true,
+                None,
+            )
+            .unwrap();
+            assert!(rdiags.is_empty());
+            let (Some(Block::Table(t1)), Some(Block::Table(t2))) =
+                (orig.blocks.first(), reparsed.blocks.first())
+            else {
+                panic!("expected tables");
+            };
+            assert_eq!(t1.colspec, t2.colspec, "emitted:\n{emitted}");
+        }
+    }
+
+    #[test]
+    fn read_with_metadata_spans_detects_yaml_inside_fenced_notes_and_editorial_divs() {
+        for (label, src) in [
+            (
+                "fenced note lexical",
+                "Body.[^n]\n\n::: ^n\n---\n_scope: lexical\n---\n\nInside.\n:::\n",
+            ),
+            (
+                "fenced note normal",
+                "Body.[^n]\n\n::: ^n\n---\nfoo: bar\n---\n\nInside.\n:::\n",
+            ),
+            (
+                "fenced note empty map",
+                "Body.[^n]\n\n::: ^n\n---\n{}\n---\n\nInside.\n:::\n",
+            ),
+            (
+                "fenced note comment",
+                "Body.[^n]\n\n::: ^n\n---\n# comment\n---\n\nInside.\n:::\n",
+            ),
+            (
+                "editorial div yaml",
+                "::: ++\n---\nfoo: bar\n---\n\nInserted.\n:::\n",
+            ),
+        ] {
+            let (_, _, _, spans) = crate::readers::qmd::read_with_metadata_spans(
+                src.as_bytes(),
+                false,
+                "test.qmd",
+                &mut io::sink(),
+                true,
+                None,
+            )
+            .unwrap();
+            assert_eq!(spans.len(), 1, "case {label} missed metadata span: {spans:?}");
+        }
     }
 }

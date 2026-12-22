@@ -7,8 +7,8 @@
  */
 
 use crate::pandoc::ast_context::ASTContext;
-use crate::pandoc::block::{Block, BlockQuote, Blocks};
-use crate::pandoc::location::node_source_info_with_context;
+use crate::pandoc::block::{Block, BlockQuote, Blocks, RawBlock};
+use crate::pandoc::location::{node_source_info_with_context, range_to_source_info_with_context};
 
 use super::pandocnativeintermediate::PandocNativeIntermediate;
 
@@ -29,6 +29,13 @@ pub fn process_block_quote(
             }
             PandocNativeIntermediate::IntermediateSection(section) => {
                 content.extend(section);
+            }
+            PandocNativeIntermediate::IntermediateMetadataString(text, range) => {
+                content.push(Block::RawBlock(Box::new(RawBlock {
+                    format: "quarto_minus_metadata".to_string(),
+                    text,
+                    source_info: range_to_source_info_with_context(&range, context),
+                })));
             }
             _ => {
                 // Skip unknown intermediates (shouldn't happen in practice)

@@ -7,8 +7,8 @@
  */
 
 use crate::pandoc::ast_context::ASTContext;
-use crate::pandoc::block::{Block, Blocks, NoteDefinitionFencedBlock};
-use crate::pandoc::location::node_source_info_with_context;
+use crate::pandoc::block::{Block, Blocks, NoteDefinitionFencedBlock, RawBlock};
+use crate::pandoc::location::{node_source_info_with_context, range_to_source_info_with_context};
 
 use super::pandocnativeintermediate::PandocNativeIntermediate;
 
@@ -37,6 +37,13 @@ pub fn process_note_definition_fenced_block(
                 }
                 PandocNativeIntermediate::IntermediateSection(blocks) => {
                     content.extend(blocks);
+                }
+                PandocNativeIntermediate::IntermediateMetadataString(text, range) => {
+                    content.push(Block::RawBlock(Box::new(RawBlock {
+                        format: "quarto_minus_metadata".to_string(),
+                        text,
+                        source_info: range_to_source_info_with_context(&range, context),
+                    })));
                 }
                 _ => {
                     // Ignore other intermediate nodes

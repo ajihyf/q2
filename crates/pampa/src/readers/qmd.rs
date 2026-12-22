@@ -354,6 +354,30 @@ fn read_impl<T: Write>(
         topdown_traverse(result, &mut filter, &mut ctx)
     };
 
+    // Defense-in-depth: also scan the concrete tree-sitter CST for any
+    // `metadata` node that might have been ignored by a container handler
+    // during `treesitter_to_pandoc`, ensuring every YAML metadata block
+    // recognized by `tree-sitter-qmd` is reported in `metadata_spans`.
+    {
+        let mut cursor = tree.walk();
+        traversals::topdown_traverse_concrete_tree(&mut cursor, &mut |node, phase| {
+            if phase == traversals::TraversePhase::Enter && node.kind() == "metadata" {
+                let target = node.child_by_field_name("body").unwrap_or(*node);
+                let span =
+                    crate::pandoc::location::node_source_info_with_context(&target, &context);
+                let span_range = span.resolve_byte_range();
+                let already_recorded = span_range.is_some()
+                    && metadata_spans
+                        .iter()
+                        .any(|(existing, _)| existing.resolve_byte_range() == span_range);
+                if !already_recorded {
+                    metadata_spans.push((span, false));
+                }
+            }
+            true
+        });
+    }
+
     // Merge meta_from_parses into result.meta
     // Both are now ConfigMapEntry - no conversion needed
     if let ConfigValueKind::Map(ref mut entries) = result.meta.value {
