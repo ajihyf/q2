@@ -72,6 +72,39 @@ pub fn read<T: Write>(
     ),
     Vec<quarto_error_reporting::DiagnosticMessage>,
 > {
+    let (doc, ctx, warnings, _metadata_spans) = read_impl(
+        input_bytes,
+        loose,
+        filename,
+        output_stream,
+        prune_errors,
+        parent_source_info,
+        None,
+    )?;
+    Ok((doc, ctx, warnings))
+}
+
+/// [`read`], also returning the exact `SourceInfo` span of every
+/// `quarto_minus_metadata` YAML block recognized by tree-sitter-qmd (including
+/// leading frontmatter, lexical metadata blocks, empty `{}` maps, and
+/// comment-only metadata blocks).
+#[allow(clippy::type_complexity)]
+pub fn read_with_metadata_spans<T: Write>(
+    input_bytes: &[u8],
+    loose: bool,
+    filename: &str,
+    output_stream: &mut T,
+    prune_errors: bool,
+    parent_source_info: Option<quarto_source_map::SourceInfo>,
+) -> Result<
+    (
+        pandoc::Pandoc,
+        ASTContext,
+        Vec<quarto_error_reporting::DiagnosticMessage>,
+        Vec<quarto_source_map::SourceInfo>,
+    ),
+    Vec<quarto_error_reporting::DiagnosticMessage>,
+> {
     read_impl(
         input_bytes,
         loose,
@@ -103,7 +136,7 @@ pub fn read_as_file<T: Write>(
     ),
     Vec<quarto_error_reporting::DiagnosticMessage>,
 > {
-    read_impl(
+    let (doc, ctx, warnings, _metadata_spans) = read_impl(
         input_bytes,
         false,
         filename,
@@ -111,7 +144,8 @@ pub fn read_as_file<T: Write>(
         prune_errors,
         None,
         Some(file_id),
-    )
+    )?;
+    Ok((doc, ctx, warnings))
 }
 
 #[allow(clippy::type_complexity)]
@@ -128,6 +162,7 @@ fn read_impl<T: Write>(
         pandoc::Pandoc,
         ASTContext,
         Vec<quarto_error_reporting::DiagnosticMessage>,
+        Vec<quarto_source_map::SourceInfo>,
     ),
     Vec<quarto_error_reporting::DiagnosticMessage>,
 > {
@@ -268,6 +303,8 @@ fn read_impl<T: Write>(
     let mut meta_from_parses: Vec<ConfigMapEntry> = Vec::new();
     // Track the source_info of the metadata block (for simple case with single block)
     let mut meta_source_info: Option<quarto_source_map::SourceInfo> = None;
+    // Track every quarto_minus_metadata block recognized by tree-sitter-qmd
+    let mut metadata_spans: Vec<quarto_source_map::SourceInfo> = Vec::new();
     // Create a separate diagnostic collector for metadata parsing warnings
     let mut meta_diagnostics = DiagnosticCollector::new();
 
@@ -276,6 +313,7 @@ fn read_impl<T: Write>(
             if rb.format != "quarto_minus_metadata" {
                 return Unchanged(rb);
             }
+            metadata_spans.push(rb.source_info.clone());
             // Phase 5: Work directly with ConfigValue, no MetaValueWithSourceInfo conversion
             // rawblock_to_config_value uses DocumentMetadata context, so strings are already
             // parsed as markdown (PandocInlines/PandocBlocks), not raw Scalar(String).
@@ -334,7 +372,7 @@ fn read_impl<T: Write>(
     // Collect all warnings
     let warnings = error_collector.into_diagnostics();
 
-    Ok((result, context, warnings))
+    Ok((result, context, warnings, metadata_spans))
 }
 
 /// Reroot Err-path diagnostic spans through `parent`.

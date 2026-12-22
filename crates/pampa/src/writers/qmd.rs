@@ -1387,15 +1387,31 @@ fn cell_has_simple_content(content: &[Block]) -> bool {
 /// A table can use pipe format if:
 /// - No cells have row_span > 1 or col_span > 1
 /// - All cells contain only "simple" content (single Para/Plain without breaks)
+fn cell_is_visually_empty(cell: &crate::pandoc::Cell) -> bool {
+    cell.content.is_empty()
+        || cell.content.iter().all(|block| match block {
+            Block::Plain(p) => p.content.is_empty()
+                || p.content
+                    .iter()
+                    .all(|inl| matches!(inl, Inline::Space(_) | Inline::SoftBreak(_))),
+            Block::Paragraph(p) => p.content.is_empty()
+                || p.content
+                    .iter()
+                    .all(|inl| matches!(inl, Inline::Space(_) | Inline::SoftBreak(_))),
+            _ => false,
+        })
+}
+
 fn table_can_use_pipe_format(table: &Table) -> bool {
     // Pipe tables only support a single non-empty header row; 0-row or
-    // multi-row headers (and single all-empty header rows, which pipe-table
+    // multi-row headers (and single all-empty header rows, including `[]{}`
+    // cells that parse as empty Plain/Paragraph blocks, which pipe-table
     // parsing lowers to an empty TableHead) require list-table format.
     if table.head.rows.len() != 1
         || table.head.rows[0]
             .cells
             .iter()
-            .all(|cell| cell.content.is_empty())
+            .all(cell_is_visually_empty)
     {
         return false;
     }
@@ -2658,6 +2674,38 @@ fn write_span(
     ctx: &mut QmdWriterContext,
 ) -> std::io::Result<()> {
     let (id, classes, keyvals) = &*span.attr;
+
+    // Resugar Pampa's lowered named footnote reference span back to `[^id]`.
+    if id.is_empty()
+        && classes.len() == 1
+        && classes[0] == "quarto-note-reference"
+        && span.content.is_empty()
+        && keyvals.len() == 1
+        && let Some(ref_id) = keyvals.get("reference-id")
+    {
+        return write!(buf, "[^{}]", ref_id);
+    }
+
+    // Resugar Pampa's lowered attributed math span back to `$...$ {#id ...}`
+    // or `$$...$$ {#id ...}` without mutating AST inline indices before
+    // incremental reconciliation.
+    if classes.iter().any(|c| c == "quarto-math-with-attribute")
+        && span.content.len() == 1
+        && let Some(Inline::Math(math)) = span.content.first()
+    {
+        write_math(math, buf, ctx)?;
+        let rest_classes: Vec<String> = classes
+            .iter()
+            .filter(|c| c.as_str() != "quarto-math-with-attribute")
+            .cloned()
+            .collect();
+        let rest_attr = (id.clone(), rest_classes, keyvals.clone());
+        if !is_empty_attr(&rest_attr) {
+            write!(buf, " ")?;
+            write_attr(&rest_attr, buf, ctx)?;
+        }
+        return Ok(());
+    }
 
     // A span whose first class is an editorial mark's is written with the
     // decorated syntax (`[++ …]`), the rest of its attributes following in
@@ -4196,5 +4244,78 @@ mod finalset_table_writer_tests {
             "leading empty content span must survive roundtrip: {:?}",
             p.content
         );
+    }
+
+    #[test]
+    fn empty_plain_header_row_stays_list_table() {
+        let src = concat!(
+            "::: {.list-table header-rows=\"1\"}\n\n",
+            "* - []{}\n",
+            "  - []{}\n",
+            "* - A\n",
+            "  - B\n",
+            ":::\n"
+        );
+        let (emitted, reparsed) = roundtrip(src);
+        assert!(emitted.contains(".list-table"), "emitted:\n{emitted}");
+        let Some(Block::Table(t)) = reparsed.blocks.first() else {
+            panic!("expected table");
+        };
+        assert_eq!(t.head.rows.len(), 1);
+    }
+
+    #[test]
+    fn write_span_resugars_note_ref_in_cite_and_math_with_attr() {
+        let src = "See [@smith, note [^fn-1]] and $x+y$ {#eq-test}.\n\n[^fn-1]: Footnote.\n";
+        let (emitted, _) = roundtrip(src);
+        assert!(emitted.contains("[^fn-1]"), "emitted:\n{emitted}");
+        assert!(emitted.contains("$x+y$ {#eq-test}"), "emitted:\n{emitted}");
+        assert!(!emitted.contains("quarto-note-reference"), "emitted:\n{emitted}");
+        assert!(
+            !emitted.contains("quarto-math-with-attribute"),
+            "emitted:\n{emitted}"
+        );
+    }
+
+    #[test]
+    fn read_with_metadata_spans_distinguishes_yaml_from_horizontal_rules() {
+        let hr_only = "---\n\n# Heading\n\nBody\n\n---\n\nEnd\n";
+        let (_, _, diags, spans) = crate::readers::qmd::read_with_metadata_spans(
+            hr_only.as_bytes(),
+            false,
+            "test.qmd",
+            &mut io::sink(),
+            true,
+            None,
+        )
+        .unwrap();
+        assert!(diags.is_empty());
+        assert!(spans.is_empty(), "horizontal rules must not produce metadata spans: {spans:?}");
+
+        let mid_empty = "Body\n\n---\n{}\n---\n\nEnd\n";
+        let (_, _, diags, spans) = crate::readers::qmd::read_with_metadata_spans(
+            mid_empty.as_bytes(),
+            false,
+            "test.qmd",
+            &mut io::sink(),
+            true,
+            None,
+        )
+        .unwrap();
+        assert!(diags.is_empty());
+        assert_eq!(spans.len(), 1);
+
+        let mid_lexical = "Body\n\n---\n_scope: lexical\nfoo: 1\n---\n\nEnd\n";
+        let (_, _, diags, spans) = crate::readers::qmd::read_with_metadata_spans(
+            mid_lexical.as_bytes(),
+            false,
+            "test.qmd",
+            &mut io::sink(),
+            true,
+            None,
+        )
+        .unwrap();
+        assert!(diags.is_empty());
+        assert_eq!(spans.len(), 1);
     }
 }
