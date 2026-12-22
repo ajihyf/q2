@@ -208,7 +208,13 @@ fn coarsen(
                     .source_info()
                     .preimage_in(target_file_id)
                 {
-                    Some(span) if original_qmd.get(span.clone()).is_some() => {
+                    Some(span)
+                        if original_qmd.get(span.clone()).is_some()
+                            && block_attrs_eq(
+                                &original_ast.blocks[*orig_idx],
+                                &new_ast.blocks[result_idx],
+                            ) =>
+                    {
                         CoarsenedEntry::Verbatim {
                             byte_range: span,
                             orig_idx: *orig_idx,
@@ -704,44 +710,132 @@ fn config_map_entry_content_eq(a: &ConfigMapEntry, b: &ConfigMapEntry) -> bool {
 // Inline Splicing (Phase 5)
 // =============================================================================
 
+fn explicit_id_eq(a_id: &str, a_explicit: bool, b_id: &str, b_explicit: bool) -> bool {
+    match (a_explicit, b_explicit) {
+        (true, true) => a_id == b_id,
+        (false, false) => true,
+        (true, false) | (false, true) => false,
+    }
+}
+
+fn blocks_attrs_eq(a: &[Block], b: &[Block]) -> bool {
+    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| block_attrs_eq(x, y))
+}
+
+fn table_rows_attrs_eq(
+    a: &[quarto_pandoc_types::table::Row],
+    b: &[quarto_pandoc_types::table::Row],
+) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(ra, rb)| {
+            ra.cells.len() == rb.cells.len()
+                && ra
+                    .cells
+                    .iter()
+                    .zip(rb.cells.iter())
+                    .all(|(ca, cb)| blocks_attrs_eq(&ca.content, &cb.content))
+        })
+}
+
 /// Check whether two blocks have equal source-visible attributes.
 ///
-/// InlineSplice preserves the original block's prefix and suffix verbatim.
-/// The suffix includes any explicit attribute text (e.g., `{.feature status="todo"}`).
-/// If that text needs to change, InlineSplice produces wrong output.
-///
-/// We compare classes and key-value pairs (which are always in the source when present).
-/// For the ID (attr.0), we only compare when the original block has an explicitly written
-/// ID (`attr_source.id.is_some()`). Auto-generated IDs (derived from header text) are not
-/// in the source, so changes to them don't affect the suffix and don't need Rewrite.
+/// InlineSplice and Verbatim copy preserve the original block's prefix and suffix
+/// verbatim. The suffix includes any explicit attribute text (e.g., `{#sec-1}` or
+/// `{.feature status="todo"}`). If that text needs to change — including adding or
+/// removing an explicit ID on a previously unlabeled block — we must fall back to
+/// Rewrite.
 fn block_attrs_eq(a: &Block, b: &Block) -> bool {
     match (a, b) {
         (Block::Header(ha), Block::Header(hb)) => {
             if ha.level != hb.level {
                 return false;
             }
-            let id_eq = if ha.attr_source.id.is_some() {
-                ha.attr.0 == hb.attr.0
-            } else {
-                true
-            };
+            let id_eq = explicit_id_eq(
+                &ha.attr.0,
+                ha.attr_source.id.is_some(),
+                &hb.attr.0,
+                hb.attr_source.id.is_some(),
+            );
             id_eq && ha.attr.1 == hb.attr.1 && ha.attr.2 == hb.attr.2
         }
         (Block::CodeBlock(ca), Block::CodeBlock(cb)) => {
-            let id_eq = if ca.attr_source.id.is_some() {
-                ca.attr.0 == cb.attr.0
-            } else {
-                true
-            };
+            let id_eq = explicit_id_eq(
+                &ca.attr.0,
+                ca.attr_source.id.is_some(),
+                &cb.attr.0,
+                cb.attr_source.id.is_some(),
+            );
             id_eq && ca.attr.1 == cb.attr.1 && ca.attr.2 == cb.attr.2
         }
         (Block::Div(da), Block::Div(db)) => {
-            let id_eq = if da.attr_source.id.is_some() {
-                da.attr.0 == db.attr.0
-            } else {
-                true
-            };
-            id_eq && da.attr.1 == db.attr.1 && da.attr.2 == db.attr.2
+            let id_eq = explicit_id_eq(
+                &da.attr.0,
+                da.attr_source.id.is_some(),
+                &db.attr.0,
+                db.attr_source.id.is_some(),
+            );
+            id_eq
+                && da.attr.1 == db.attr.1
+                && da.attr.2 == db.attr.2
+                && blocks_attrs_eq(&da.content, &db.content)
+        }
+        (Block::BlockQuote(ba), Block::BlockQuote(bb)) => {
+            blocks_attrs_eq(&ba.content, &bb.content)
+        }
+        (Block::BulletList(ba), Block::BulletList(bb)) => {
+            ba.content.len() == bb.content.len()
+                && ba
+                    .content
+                    .iter()
+                    .zip(bb.content.iter())
+                    .all(|(la, lb)| blocks_attrs_eq(la, lb))
+        }
+        (Block::OrderedList(oa), Block::OrderedList(ob)) => {
+            oa.content.len() == ob.content.len()
+                && oa
+                    .content
+                    .iter()
+                    .zip(ob.content.iter())
+                    .all(|(la, lb)| blocks_attrs_eq(la, lb))
+        }
+        (Block::DefinitionList(da), Block::DefinitionList(db)) => {
+            da.content.len() == db.content.len()
+                && da.content.iter().zip(db.content.iter()).all(|((_, defs_a), (_, defs_b))| {
+                    defs_a.len() == defs_b.len()
+                        && defs_a
+                            .iter()
+                            .zip(defs_b.iter())
+                            .all(|(ba, bb)| blocks_attrs_eq(ba, bb))
+                })
+        }
+        (Block::NoteDefinitionFencedBlock(na), Block::NoteDefinitionFencedBlock(nb)) => {
+            na.id == nb.id && blocks_attrs_eq(&na.content, &nb.content)
+        }
+        (Block::Figure(fa), Block::Figure(fb)) => {
+            explicit_id_eq(
+                &fa.attr.0,
+                fa.attr_source.id.is_some(),
+                &fb.attr.0,
+                fb.attr_source.id.is_some(),
+            ) && fa.attr.1 == fb.attr.1
+                && fa.attr.2 == fb.attr.2
+                && blocks_attrs_eq(&fa.content, &fb.content)
+        }
+        (Block::Table(ta), Block::Table(tb)) => {
+            explicit_id_eq(
+                &ta.attr.0,
+                ta.attr_source.id.is_some(),
+                &tb.attr.0,
+                tb.attr_source.id.is_some(),
+            ) && ta.attr.1 == tb.attr.1
+                && ta.attr.2 == tb.attr.2
+                && table_rows_attrs_eq(&ta.head.rows, &tb.head.rows)
+                && ta.bodies.len() == tb.bodies.len()
+                && ta.bodies.iter().zip(tb.bodies.iter()).all(|(ba, bb)| {
+                    table_rows_attrs_eq(&ba.head, &bb.head)
+                        && table_rows_attrs_eq(&ba.body, &bb.body)
+                })
+                && table_rows_attrs_eq(&ta.foot.rows, &tb.foot.rows)
         }
         // Blocks without attributes are always attr-equal
         _ => true,
@@ -2407,5 +2501,35 @@ mod tiling_auditor_tests {
         // the assertion bd-1d6io exists to make.
         check_tightness("attr-key", &(0..5), b" bb=1", None, &mut findings);
         assert_eq!(findings.len(), 1, "None must keep the check strict");
+    }
+
+    #[test]
+    fn incremental_write_emits_explicit_id_added_or_removed_on_headers() {
+        use quarto_ast_reconcile::compute_reconciliation;
+
+        let orig_qmd = "# 引言\n\n# sec-1\n\n## 保持 {#sec-keep}\n";
+        let (orig_ast, _, _) =
+            crate::readers::qmd::read(orig_qmd.as_bytes(), false, "test.qmd", &mut std::io::sink(), true, None)
+                .expect("parse orig");
+        let target_qmd = "# 引言 {#sec-1}\n\n# sec-1 {#sec-1}\n\n## 保持\n";
+        let (target_ast, _, _) =
+            crate::readers::qmd::read(target_qmd.as_bytes(), false, "test.qmd", &mut std::io::sink(), true, None)
+                .expect("parse target");
+
+        let plan = compute_reconciliation(&orig_ast, &target_ast);
+        let written = incremental_write(orig_qmd, &orig_ast, &target_ast, &plan)
+            .expect("incremental write");
+        assert!(
+            written.contains("# 引言 {#sec-1}"),
+            "expected explicit id on unlabeled heading; got:\n{written}"
+        );
+        assert!(
+            written.contains("# sec-1 {#sec-1}"),
+            "expected explicit id even when matching auto-slug; got:\n{written}"
+        );
+        assert!(
+            !written.contains("{#sec-keep}"),
+            "expected removed explicit id to be dropped; got:\n{written}"
+        );
     }
 }
